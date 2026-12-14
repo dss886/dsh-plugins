@@ -20,8 +20,9 @@
 //
 // Two rules of the house style apply: colors are theme tokens from the host's
 // alias layer (`--dsw-alias-*`, which already carries both palettes) each with
-// a literal fallback, and no layout value is ever set from JavaScript. The one
-// inline style in this file is the popover's runtime position.
+// a literal fallback, and no layout value is ever set from JavaScript except
+// what can only be measured at runtime: the popover's position and, because
+// the sidebar is draggable, its width (copied from the balance card).
 
 const STYLESHEET = `
 /* ── trigger card: the balance row sitting above the Settings row ────────── */
@@ -107,7 +108,9 @@ const STYLESHEET = `
 }
 
 /* ── popover: same skin as the composer's stat dialog ────────────────────── */
-/* Placement (left/top/visibility) is the one value JavaScript supplies. */
+/* Placement (left/top/visibility) and the measured width are the only values
+   JavaScript supplies; the width here is the first-frame fallback, overridden
+   by the inline width once the trigger has been measured. */
 .dss886-dsh-usage-panel {
   position: fixed;
   z-index: 1100;
@@ -205,10 +208,25 @@ window.__ModuleLoader__.load({
     const API = '/dss886-dsh-usage/api/usage'
     const DASHBOARD_URL = 'https://platform.deepseek.com/usage'
     const REFRESH_MS = 60_000
-    /** Viewport margin kept by the placement clamp (the Menu portal margin). */
+    /**
+     * Viewport margin kept by the placement clamp (the Menu portal margin).
+     * Wide panels follow the card's own inset on the left so the two edges
+     * line up; the right edge and the top always keep this margin.
+     */
     const PANEL_MARGIN = 12
     /** Distance between the trigger's top edge and the panel's bottom. */
     const PANEL_GAP = 8
+    /**
+     * Panel width when there is no balance bar to copy: the collapsed rail
+     * trigger is a 36px glyph, so the panel keeps its comfortable default.
+     */
+    const PANEL_WIDTH = 256
+    /**
+     * The sidebar animates between 56px and its drag width, so a card can
+     * briefly be far narrower than its resting 248px; the panel must stay
+     * readable and shrink back to the card once the animation settles.
+     */
+    const PANEL_MIN_WIDTH = 180
 
     const styles = h('style', { key: 'dss886-dsh-usage-style', dangerouslySetInnerHTML: { __html: STYLESHEET } })
 
@@ -317,11 +335,22 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    /** Fixed placement above the trigger, clamped inside the viewport. */
-    function usePlacement(open, triggerRef, panelRef) {
+    /**
+     * Placement above the trigger, clamped inside the viewport.
+     *
+     * In the wide sidebar the panel copies the balance card's width and
+     * horizontal bounds, so it matches the card at any sidebar width; the card
+     * already sits inside the sidebar's own padding, so the panel lines up
+     * with the card rather than jumping to the 12px portal margin. The rail has
+     * no bar to copy and keeps the default width. A transient animation width
+     * never takes the panel below PANEL_MIN_WIDTH, the right edge keeps the
+     * 12px viewport margin, and a narrow window shrinks the panel to fit
+     * instead of overflowing.
+     */
+    function usePlacement(open, triggerRef, panelRef, matchTrigger, revision) {
       const [pos, setPos] = React.useState(null)
 
-      React.useEffect(function () {
+      React.useLayoutEffect(function () {
         if (!open) {
           setPos(null)
           return undefined
@@ -331,24 +360,45 @@ window.__ModuleLoader__.load({
           const panel = panelRef.current
           if (!trigger) return
           const anchor = trigger.getBoundingClientRect()
-          const width = panel ? panel.offsetWidth : 300
+          const viewportWidth = window.innerWidth
+          const desired = matchTrigger ? Math.max(anchor.width, PANEL_MIN_WIDTH) : PANEL_WIDTH
+          const width = Math.min(desired, Math.max(0, viewportWidth - PANEL_MARGIN * 2))
           const height = panel ? panel.offsetHeight : 140
+          // A card closer to the viewport edge than the portal margin keeps
+          // its own inset; the panel never moves further in than the card.
+          const floor = matchTrigger ? Math.min(PANEL_MARGIN, Math.max(0, anchor.left)) : PANEL_MARGIN
           let left = anchor.right - width
-          left = Math.min(Math.max(PANEL_MARGIN, left), window.innerWidth - width - PANEL_MARGIN)
+          left = Math.min(Math.max(floor, left), viewportWidth - width - PANEL_MARGIN)
           let top = anchor.top - height - PANEL_GAP
           top = Math.min(Math.max(PANEL_MARGIN, top), window.innerHeight - height - PANEL_MARGIN)
-          setPos({ left: Math.round(left), top: Math.round(top) })
+          // Round the two horizontal edges, then derive the width from them so
+          // a fractional card rect cannot overshoot its right edge.
+          const leftPx = Math.round(left)
+          const widthPx = Math.round(left + width) - leftPx
+          const topPx = Math.round(top)
+          setPos(function (previous) {
+            if (previous !== null && previous.left === leftPx && previous.top === topPx && previous.width === widthPx) return previous
+            return { left: leftPx, top: topPx, width: widthPx }
+          })
         }
         place()
         // The first pass runs before the panel reports its size, so place once
-        // more on the next frame; resize keeps it inside the viewport.
+        // more on the next frame; resize keeps it inside the viewport. The
+        // panel's own size is observed too, because its content (the data row,
+        // the failure marker) can change its height while it is open.
         const frame = window.requestAnimationFrame(place)
         window.addEventListener('resize', place)
+        const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(place) : null
+        if (observer !== null && triggerRef.current !== null) {
+          observer.observe(triggerRef.current)
+          if (panelRef.current !== null) observer.observe(panelRef.current)
+        }
         return function () {
           window.cancelAnimationFrame(frame)
           window.removeEventListener('resize', place)
+          if (observer !== null) observer.disconnect()
         }
-      }, [open, triggerRef, panelRef])
+      }, [open, triggerRef, panelRef, matchTrigger, revision])
 
       return pos
     }
@@ -360,7 +410,9 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false)
       const triggerRef = React.useRef(null)
       const panelRef = React.useRef(null)
-      const pos = usePlacement(open, triggerRef, panelRef)
+      // `data` is the revision that mounts the panel; observing it lets the
+      // placement run once the panel exists and can be measured.
+      const pos = usePlacement(open, triggerRef, panelRef, wide, data)
 
       React.useEffect(function () {
         let alive = true
@@ -432,7 +484,7 @@ window.__ModuleLoader__.load({
               'aria-label': 'DeepSeek 用量',
               style: pos === null
                 ? { left: 0, top: 0, visibility: 'hidden' }
-                : { left: pos.left, top: pos.top },
+                : { left: pos.left, top: pos.top, width: pos.width },
             },
               h('div', { className: 'dss886-dsh-usage-title' },
                 h('button', {
