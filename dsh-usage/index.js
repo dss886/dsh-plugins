@@ -1,9 +1,11 @@
 // @dss886/dsh-usage — host half.
 //
-// Two data sources, one route, and neither needs a platform login token:
-//   1. Balance — the official `GET https://api.deepseek.com/user/balance`,
-//      authenticated by the harness's own DeepSeek API key credential. Always
-//      available, no session state to expire.
+// Two data sources, one route:
+//   1. Balance — the official `GET https://api.deepseek.com/user/balance`
+//      when a DeepSeek API key credential is configured, else the signed-in
+//      DeepSeek account through `ctx.deepseekAccount` (the same Platform
+//      wallet, read with the stored login grant). An installation that only
+//      signed in therefore still shows a balance.
 //   2. Token usage — replayed once from the harness's durable session logs and
 //      metered live from the `assistant/message` usage the agent loop commits
 //      for every model call, accumulated per local day into a small JSON file
@@ -19,6 +21,10 @@ export const inject = ['webServer', 'credentials', 'timer']
 
 const BALANCE_URL = 'https://api.deepseek.com/user/balance'
 const API_KEY_REF = 'DEEPSEEK_API_KEY'
+const ACCOUNT_SERVICE = 'deepseekAccount'
+/** Platform login locale; this plugin renders Chinese copy, and the service
+ * reduces it to the wire locale `zh_CN` anyway. */
+const ACCOUNT_LOCALE = 'zh-CN'
 
 const STATE_VERSION = 2
 const KEEP_DAYS = 92
@@ -382,6 +388,65 @@ function runwayOf(balanceTotal, weekCostCny) {
   return balance / (cost / 7)
 }
 
+/**
+ * Render a summed wallet amount the way the balance endpoint does: a decimal
+ * string with two fractional digits.
+ *
+ * Platform sends balances as decimal strings (it feeds them to big.js), so
+ * they are summed as numbers and rounded back to cents before rendering; a
+ * long unrounded sum would show binary floating-point noise as money.
+ */
+function moneyValue(total) {
+  const amount = Number(total)
+  if (!Number.isFinite(amount)) return '0.00'
+  return (Math.round(amount * 100) / 100).toFixed(2)
+}
+
+/**
+ * Currency shared by the account's recharge and bonus wallets.
+ *
+ * A Platform account can hold wallets in several currencies at once. The card
+ * shows one reading, so CNY wins when present and the first recognized
+ * currency is the fallback; unknown or malformed wallets are ignored.
+ */
+function walletCurrency(normalWallets, bonusWallets) {
+  const known = ['CNY', 'USD']
+  for (const wallets of [normalWallets, bonusWallets]) {
+    for (const wallet of wallets) {
+      if (wallet !== null && typeof wallet === 'object' && wallet.currency === 'CNY') return 'CNY'
+    }
+  }
+  for (const wallets of [normalWallets, bonusWallets]) {
+    for (const wallet of wallets) {
+      if (wallet !== null && typeof wallet === 'object' && known.includes(wallet.currency)) return wallet.currency
+    }
+  }
+  return 'CNY'
+}
+
+/** Sum one wallet list restricted to the reported currency. */
+function sumWallets(wallets, currency) {
+  let total = 0
+  for (const wallet of wallets) {
+    if (wallet === null || typeof wallet !== 'object' || wallet.currency !== currency) continue
+    const amount = Number(wallet.balance)
+    if (Number.isFinite(amount)) total += amount
+  }
+  return total
+}
+
+/**
+ * Project the account service's wallet lists onto the same reading the
+ * API-key balance endpoint returns: `total` / `toppedUp` (充值) / `granted`
+ * (赠送), all in one currency.
+ */
+function accountAmounts(normalWallets, bonusWallets) {
+  const currency = walletCurrency(normalWallets, bonusWallets)
+  const toppedUp = sumWallets(normalWallets, currency)
+  const granted = sumWallets(bonusWallets, currency)
+  return { currency, toppedUp: moneyValue(toppedUp), granted: moneyValue(granted), total: moneyValue(toppedUp + granted) }
+}
+
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 
 /**
@@ -456,13 +521,15 @@ export function apply(ctx) {
   let loadPromise = null
   let dirty = false
   let flushTimer = null
-  let balanceCache = { at: 0, value: null }
+  let keyBalanceCache = { at: 0, value: null }
+  let accountCache = { at: 0, value: null }
 
   const files = statePaths()
   const file = files[0]
 
   function resetCaches() {
-    balanceCache = { at: 0, value: null }
+    keyBalanceCache = { at: 0, value: null }
+    accountCache = { at: 0, value: null }
   }
 
   // The persisted state file is the only thing here that needs I/O, so it is
@@ -624,50 +691,180 @@ export function apply(ctx) {
     }
   }
 
-  // ---- balance (official, API-key authenticated) ----
-  async function balance(force) {
-    const now = Date.now()
-    if (!force && balanceCache.value !== null && now - balanceCache.at < BALANCE_TTL_MS) return balanceCache.value
-    const apiKey = await resolveApiKey()
-    if (apiKey === null) {
-      const value = { status: 'missing-key', configured: false }
-      balanceCache = { at: now, value }
-      return value
+  // ---- balance ----
+  //
+  // Two independent credentials can answer "how much is left":
+  //   1. the configured `DEEPSEEK_API_KEY`, through the official
+  //      `api.deepseek.com/user/balance` endpoint;
+  //   2. a signed-in DeepSeek account, through `ctx.deepseekAccount`, which
+  //      reads the same Platform wallet as the account pages
+  //      (`normal_wallets` = 充值, `bonus_wallets` = 赠送).
+  //
+  // The account answers only when no API key is configured. A configured key
+  // is an explicit choice, so its reading is reported as-is even when the key
+  // is rejected or the endpoint is down: silently substituting the account
+  // would hide a broken key and could show a different account's money. The
+  // source travels in `balance.source`, which the popover shows.
+
+  /**
+   * Version sent as `x-client-version`; resolved once, best effort.
+   *
+   * The page reports this exact value as `DSH_CLIENT_VERSION`, and the account
+   * service forwards it to Platform for UI-originated requests. The web boot
+   * graph publishes it as the release identity; a profile without the Web
+   * carrier falls back to the installed CLI manifest.
+   */
+  let clientVersion = null
+
+  async function resolveClientVersion() {
+    if (clientVersion !== null) return clientVersion
+    const web = ctx.get('clientModules')
+    try {
+      const version = web === undefined || web === null ? undefined : web.graph().release.version
+      if (typeof version === 'string' && version.trim() !== '') {
+        clientVersion = version.trim()
+        return clientVersion
+      }
+    } catch {
+      // A graph that cannot be read yet is only an identity hint.
     }
+    const installDir = typeof process.env.DSH_INSTALL_DIR === 'string' ? process.env.DSH_INSTALL_DIR.trim() : ''
+    if (installDir !== '') {
+      try {
+        const manifest = JSON.parse(await readFile(join(installDir, 'package.json'), 'utf8'))
+        const version = manifest !== null && typeof manifest === 'object' && typeof manifest.version === 'string'
+          ? manifest.version.trim()
+          : ''
+        if (version !== '') {
+          clientVersion = version
+          return clientVersion
+        }
+      } catch {
+        // The manifest is only an identity hint; an unreadable one must not
+        // break the balance read.
+      }
+    }
+    clientVersion = '0.0.0'
+    return clientVersion
+  }
+
+  /** Every Platform request needs the identity of the UI making it. */
+  async function accountClient() {
+    return {
+      version: await resolveClientVersion(),
+      locale: ACCOUNT_LOCALE,
+      timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
+    }
+  }
+
+  async function apiKeyBalance(force) {
+    const now = Date.now()
+    if (!force && keyBalanceCache.value !== null && now - keyBalanceCache.at < BALANCE_TTL_MS) return keyBalanceCache.value
+    const apiKey = await resolveApiKey()
+    if (apiKey === null) return null
     try {
       const { status, body } = await fetchJson(BALANCE_URL, { authorization: 'Bearer ' + apiKey }, REQUEST_TIMEOUT_MS)
       if (status === 401 || status === 403) {
-        const value = { status: 'invalid-key', configured: true }
-        balanceCache = { at: now, value }
+        const value = { status: 'invalid-key' }
+        keyBalanceCache = { at: now, value }
         return value
       }
       if (status !== 200 || body === null || typeof body !== 'object' || !Array.isArray(body.balance_infos)) {
-        return { status: 'error', configured: true, httpStatus: status }
+        return { status: 'error', httpStatus: status }
       }
       const info = body.balance_infos[0]
       const value = {
         status: 'ok',
-        configured: true,
         available: body.is_available === true,
         currency: info && info.currency ? info.currency : 'CNY',
         total: info && info.total_balance !== undefined ? info.total_balance : null,
         granted: info && info.granted_balance !== undefined ? info.granted_balance : null,
         toppedUp: info && info.topped_up_balance !== undefined ? info.topped_up_balance : null,
       }
-      balanceCache = { at: now, value }
+      keyBalanceCache = { at: now, value }
       return value
     } catch (error) {
-      return { status: 'unreachable', configured: true, message: String(error && error.message ? error.message : error) }
+      return { status: 'unreachable', message: String(error && error.message ? error.message : error) }
     }
+  }
+
+  /**
+   * Wallet reading of the signed-in account, or why there is none.
+   *
+   * The account service ships with the Desktop and account compositions but
+   * not with every profile, so it is read through optional access. Only a
+   * successful reading is cached: a failed query is retried on the next
+   * refresh, and a credential-record change (sign-in, switch, sign-out)
+   * drops the cache before the next poll.
+   */
+  async function accountBalance(force) {
+    const now = Date.now()
+    if (!force && accountCache.value !== null && now - accountCache.at < BALANCE_TTL_MS) return accountCache.value
+    const account = ctx.get(ACCOUNT_SERVICE)
+    if (account === undefined || account === null) return { status: 'unavailable' }
+    try {
+      const accountState = await account.getState()
+      const signedIn = accountState !== null && typeof accountState === 'object' && accountState.status === 'credential-stored'
+      if (!signedIn) return { status: 'signed-out' }
+      const details = await account.getBalance(await accountClient())
+      // A null outcome means the grant was removed while the query ran.
+      if (details === null) return { status: 'signed-out' }
+      if (typeof details !== 'object' || details.status !== 'ready') {
+        return { status: 'failed' }
+      }
+      const value = Object.assign(
+        { status: 'ok' },
+        accountAmounts(
+          Array.isArray(details.value) ? details.value : [],
+          Array.isArray(details.bonusWallets) ? details.bonusWallets : [],
+        ),
+      )
+      accountCache = { at: now, value }
+      return value
+    } catch (error) {
+      ctx.logger?.warn?.('dss886-dsh-usage: account balance unavailable: ' + String(error))
+      return { status: 'failed' }
+    }
+  }
+
+  /**
+   * One balance reading for the card.
+   *
+   * A configured API key answers alone; without one the signed-in account
+   * does. When neither can, the status tells the card what to say:
+   * `missing-key` (no account service either), `signed-out` (account service
+   * present, nobody logged in), `invalid-key`, `error`, `unreachable`.
+   */
+  async function resolveBalance(force, keyInfo) {
+    const keyValue = keyInfo.configured ? await apiKeyBalance(force) : null
+    if (keyValue !== null) return Object.assign({ source: 'api-key' }, keyValue)
+    const accountValue = await accountBalance(force)
+    if (accountValue.status === 'ok') {
+      return {
+        status: 'ok',
+        source: 'account',
+        currency: accountValue.currency,
+        total: accountValue.total,
+        granted: accountValue.granted,
+        toppedUp: accountValue.toppedUp,
+      }
+    }
+    if (accountValue.status === 'failed') {
+      return { status: 'error', source: null }
+    }
+    if (accountValue.status === 'signed-out') {
+      return { status: 'signed-out', source: null }
+    }
+    return { status: 'missing-key', source: null }
   }
 
   async function snapshot(force) {
     await ensureLoaded()
     const now = Date.now()
     prune(state, now)
-    const balanceValue = await balance(force)
-    const local = windowSummary(state, now)
     const keyInfo = await describeApiKey()
+    const balanceValue = await resolveBalance(force, keyInfo)
+    const local = windowSummary(state, now)
     local.runwayDays = runwayOf(balanceValue.total, local.weekCostCny)
     local.runwayBasisTokens = local.weekTokens
     const balanceTotal = Number(balanceValue.total)
@@ -722,6 +919,10 @@ export function apply(ctx) {
   ctx.effect(() => {
     const offEvent = ctx.on('session/event', onSessionEvent)
     const offCredentials = ctx.on('credentials/reference-updated', onSettings)
+    // The account grant is a credential record: a sign-in, an account switch
+    // or a sign-out rewrites it, so the cached wallet reading is dropped and
+    // the next refresh reflects the new identity.
+    const offRecord = ctx.on('credentials/record-updated', onSettings)
     const offSetting = ctx.on('settings/updated', onSettings)
     const offInterval = ctx.interval(() => {
       if (loaded) prune(state, Date.now())
@@ -730,6 +931,7 @@ export function apply(ctx) {
     return () => {
       offEvent()
       offCredentials()
+      offRecord()
       offSetting()
       offInterval()
       if (flushTimer !== null) {
@@ -755,6 +957,10 @@ export const helpers = {
   windowSummary,
   estimateCostCny,
   runwayOf,
+  moneyValue,
+  walletCurrency,
+  sumWallets,
+  accountAmounts,
   isPeak,
   decodeZstdFrames,
   PRICES,

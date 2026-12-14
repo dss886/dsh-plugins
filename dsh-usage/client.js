@@ -288,6 +288,9 @@ window.__ModuleLoader__.load({
      */
     function balanceReading(balance) {
       if (balance.status === 'missing-key') return { label: '余额', value: '未配置 API Key', low: false }
+      // The host knows whether a DeepSeek account login is available at all; an
+      // installation that only signs in sees this instead of the API-key hint.
+      if (balance.status === 'signed-out') return { label: '余额', value: '未登录', low: false }
       if (balance.status === 'invalid-key') return { label: '余额', value: 'API Key 无效', low: false }
       if (balance.status === 'unreachable' || balance.status === 'error') return { label: '余额', value: '读取失败', low: false }
       const amount = fmtAmount(balance.currency, balance.total)
@@ -300,6 +303,18 @@ window.__ModuleLoader__.load({
         value: fmtAmount(balance.currency, balance.toppedUp) + ' / ' + fmtAmount(balance.currency, balance.granted),
         low: balance.low === true,
       }
+    }
+
+    /**
+     * Which credential produced the balance: `DeepSeek 账号` for the signed-in
+     * account, `API Key` for a configured `DEEPSEEK_API_KEY`.
+     * @returns the label, or null while there is no reading to attribute.
+     */
+    function balanceSource(balance) {
+      if (balance === null || typeof balance !== 'object' || balance.status !== 'ok') return null
+      if (balance.source === 'account') return 'DeepSeek 账号'
+      if (balance.source === 'api-key') return 'API Key'
+      return null
     }
 
     /** Fixed placement above the trigger, clamped inside the viewport. */
@@ -400,6 +415,7 @@ window.__ModuleLoader__.load({
       }, [])
 
       const reading = data === null ? null : balanceReading(data.balance ?? {})
+      const source = data === null ? null : balanceSource(data.balance ?? {})
       const pendingText = failed ? '用量不可用' : '读取中…'
       const value = reading === null ? pendingText : reading.value
       const label = reading === null ? '余额' : reading.label
@@ -431,6 +447,10 @@ window.__ModuleLoader__.load({
                 failed ? h('span', null, '刷新失败') : null),
               h('div', { className: 'dss886-dsh-usage-rule', 'aria-hidden': true }),
               h('dl', { className: 'dss886-dsh-usage-details' },
+                // Provenance qualifies the heading's amount, so it leads the
+                // detail rows instead of reading as a fourth "today" stat.
+                source === null ? null : h('dt', null, '余额来源'),
+                source === null ? null : h('dd', null, source),
                 h('dt', null, '今日Token用量'),
                 h('dd', null, fmtTokens(usage.today)),
                 h('dt', null, '今日缓存命中率'),
@@ -453,7 +473,8 @@ window.__ModuleLoader__.load({
             onClick: function () { setOpen(!open) },
             // The rail has no room for the reading, so the balance moves into
             // the tooltip and the glyph carries the meaning.
-            title: 'DeepSeek 用量 · ' + label + ' ' + value,
+            title: 'DeepSeek 用量 · ' + label + ' ' + value + (source === null ? '' : '（' + source + '）'),
+            'aria-label': 'DeepSeek 用量 · ' + label + ' ' + value,
           }, TOKEN_ICON),
           dialog)
       }
@@ -468,7 +489,7 @@ window.__ModuleLoader__.load({
           'aria-haspopup': 'dialog',
           'aria-expanded': open,
           onClick: function () { setOpen(!open) },
-          title: label + ' - ' + value,
+          title: label + (source === null ? '' : '（' + source + '）') + ' - ' + value,
         },
           h('span', { className: 'dss886-dsh-usage-card-label' }, TOKEN_ICON, label),
           h('span', { className: 'dss886-dsh-usage-card-value' }, value)),

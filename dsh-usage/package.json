@@ -1,8 +1,8 @@
 {
   "name": "@dss886/dsh-usage",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "DeepSeek usage chip above the sidebar Settings row: balance, today's tokens, cache hit rate and estimated cost",
+  "description": "DeepSeek usage chip above the sidebar Settings row: balance (API key or signed-in account), today's tokens, cache hit rate and estimated cost",
   "type": "module",
   "main": "./index.js",
   "exports": {
